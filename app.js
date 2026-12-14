@@ -65,6 +65,8 @@ const DEFAULTS = {
     onboarded: false, med: 'tirzepatide', dose: 2.5, interval: 7, units: 'us',
     heightCm: null, goalKg: null, proteinG: 100, waterMl: 2000, calories: 1600,
     reminderHour: 9, custom: { name: 'Custom', F: 0.8, t12: 120, tmax: 24 }, lastNotified: '',
+    // Native (iOS app) only
+    remindersOn: true, reminderTime: '', healthSync: false, lastHealthSync: 0,
   },
   shots: [], weights: [], days: {},
 };
@@ -78,6 +80,82 @@ function load() {
 }
 function save() { localStorage.setItem(KEY, JSON.stringify(state)); }
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+
+/* ───────────── Native bridge (iOS app via Capacitor) ─────────────
+   In the browser none of this runs; window.capacitorExports only exists in the app bundle. */
+const NATIVE = !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform());
+const nativePlugin = (name) => (NATIVE && window.capacitorExports ? window.capacitorExports.registerPlugin(name) : null);
+const Notify = nativePlugin('LocalNotifications');
+const Health = nativePlugin('Health');
+const Files = nativePlugin('Filesystem');
+const Sharer = nativePlugin('Share');
+
+function reminderClock() {
+  const s = state.settings;
+  if (/^\d{1,2}:\d{2}$/.test(s.reminderTime || '')) return s.reminderTime.split(':').map(Number);
+  const last = lastShot();
+  if (last) { const d = new Date(last.t); return [d.getHours(), d.getMinutes()]; } // default: the time you usually inject
+  return [s.reminderHour ?? 9, 0];
+}
+
+// Rebuilds every pending reminder from the current log, so logging a shot moves the schedule with it.
+async function scheduleReminders() {
+  if (!Notify) return;
+  try {
+    const pending = await Notify.getPending();
+    if (pending.notifications.length) await Notify.cancel({ notifications: pending.notifications.map((n) => ({ id: n.id })) });
+    const s = state.settings, due = nextDue();
+    if (!s.remindersOn || !due) return;
+    let perm = await Notify.checkPermissions();
+    if (perm.display !== 'granted') perm = await Notify.requestPermissions();
+    if (perm.display !== 'granted') return;
+    const [hh, mm] = reminderClock();
+    const base = new Date(due); base.setHours(hh, mm, 0, 0);
+    const name = s.med === 'custom' ? s.custom.name : MEDS[s.med].name;
+    const list = [];
+    for (let i = 0; i < 8; i++) {
+      const at = new Date(base); at.setDate(base.getDate() + i * s.interval);
+      if (at.getTime() > Date.now() + 60e3) list.push({ id: 100 + i, title: 'Shot day', body: `Time for your ${name} shot, ${fmtDose(s.dose)}.`, schedule: { at } });
+    }
+    const follow = new Date(base); follow.setDate(base.getDate() + 1);
+    if (follow.getTime() > Date.now() + 60e3) list.push({ id: 99, title: 'Shot still due', body: `You haven’t logged your ${name} shot yet.`, schedule: { at: follow } });
+    if (list.length) await Notify.schedule({ notifications: list });
+  } catch (e) { console.warn('reminders', e); }
+}
+
+async function syncHealth(interactive) {
+  if (!Health) return;
+  try {
+    if (interactive) {
+      const av = await Health.isAvailable();
+      if (!av.available) { toast('Apple Health isn’t available'); return; }
+      await Health.requestAuthorization({ read: ['weight'], write: ['weight'] });
+    }
+    const s = state.settings;
+    const since = s.lastHealthSync ? s.lastHealthSync - 2 * DAY : Date.now() - 730 * DAY;
+    const { samples } = await Health.readSamples({ dataType: 'weight', startDate: new Date(since).toISOString(), endDate: new Date().toISOString(), limit: 2000, ascending: true });
+    let added = 0;
+    for (const x of samples) {
+      const t = new Date(x.startDate).getTime();
+      const kg = x.unit === 'pound' ? x.value / 2.20462 : x.value;
+      const dup = state.weights.some((w) => (x.platformId && w.hkId === x.platformId) || (Math.abs(w.t - t) < 30 * 60e3 && Math.abs(w.kg - kg) < 0.05));
+      if (dup || !(kg > 0)) continue;
+      state.weights.push({ id: uid(), t, kg, hkId: x.platformId || null, src: 'health' });
+      added++;
+    }
+    s.lastHealthSync = Date.now(); save();
+    if (added) render();
+    if (interactive) toast(added ? `Imported ${plural(added, 'weigh-in')}` : 'No new weigh-ins in Health');
+  } catch (e) {
+    console.warn('health', e);
+    if (interactive) toast('Couldn’t read Apple Health');
+  }
+}
+
+async function saveWeightToHealth(w) {
+  if (!Health || !state.settings.healthSync || w.src === 'health') return;
+  try { await Health.saveSample({ dataType: 'weight', value: +w.kg.toFixed(2), startDate: new Date(w.t).toISOString() }); } catch (e) { console.warn('health save', e); }
+}
 
 /* ───────────── Formatting ───────────── */
 const $ = (s, r = document) => r.querySelector(s);
@@ -534,6 +612,7 @@ function shotSheet(existing) {
     if (existing) Object.assign(existing, rec); else state.shots.push(rec);
     if (!existing) { s.med = rec.med; s.dose = dose; }
     save(); toast(existing ? 'Shot updated' : 'Shot logged');
+    scheduleReminders();
   });
   const body = $('#sheet-body');
   body.addEventListener('click', (e) => {
@@ -544,7 +623,7 @@ function shotSheet(existing) {
     const p = e.target.closest('[data-p]');
     if (p) { shot.pain = shot.pain === +p.dataset.p ? null : +p.dataset.p; body.querySelectorAll('[data-p]').forEach((x) => x.classList.toggle('on', +x.dataset.p === shot.pain)); }
     const del = e.target.closest('[data-act="delete-shot"]');
-    if (del) { state.shots = state.shots.filter((x) => x.id !== del.dataset.id); save(); closeSheet(); render(); toast('Shot deleted'); }
+    if (del) { state.shots = state.shots.filter((x) => x.id !== del.dataset.id); save(); closeSheet(); render(); toast('Shot deleted'); scheduleReminders(); }
   });
   $('#f-med').addEventListener('change', (e) => { shot.med = e.target.value; $('#dose-chips').innerHTML = doseChips(shot.med); });
 }
@@ -565,7 +644,7 @@ function weightSheet(existing) {
     if (!(v > 0) || !d) { toast('Enter a weight'); return false; }
     const day = fromKey(d); const nowD = new Date(); day.setHours(nowD.getHours(), nowD.getMinutes());
     const rec = { id: w.id || uid(), t: day.getTime(), kg: fromW(v) };
-    if (existing) Object.assign(existing, rec); else state.weights.push(rec);
+    if (existing) Object.assign(existing, rec); else { state.weights.push(rec); saveWeightToHealth(rec); }
     save(); toast('Weight saved');
   });
   const del = $('#sheet-body [data-act="delete-weight"]');
@@ -608,14 +687,28 @@ function settingsSheet(first = false) {
       <div class="field"><label for="s-cal">Calorie goal</label><input id="s-cal" class="num" type="number" inputmode="numeric" value="${s.calories}"></div>
     </div>
 
-    ${first ? '' : `
+    ${first ? '' : NATIVE ? `
+    <div class="section-label">Reminders</div>
+    <div class="form">
+      <div class="field"><label for="s-ron">Shot reminders</label><select id="s-ron"><option value="1" ${s.remindersOn ? 'selected' : ''}>On</option><option value="0" ${!s.remindersOn ? 'selected' : ''}>Off</option></select></div>
+      <div class="field"><label for="s-rt">Remind at</label><input id="s-rt" type="time" value="${(() => { const [h, m] = reminderClock(); return String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0'); })()}"></div>
+    </div>
+    <p class="form-note">Notifies you on shot day, then again the next day if the shot isn’t logged. Defaults to the time of your last shot.</p>
+    <div class="section-label">Apple Health</div>
+    <div class="form">
+      <div class="field"><label for="s-hk">Sync weight</label><select id="s-hk"><option value="1" ${s.healthSync ? 'selected' : ''}>On</option><option value="0" ${!s.healthSync ? 'selected' : ''}>Off</option></select></div>
+    </div>
+    <button class="btn secondary" data-act="health-import" style="margin-bottom:6px">Import weight from Health now</button>
+    <p class="form-note" style="margin-top:6px">When on, new weigh-ins from your scale or the Health app appear here, and weights you log in Cadence are saved to Health.</p>
+    ` : `
     <div class="section-label">Reminders</div>
     <div class="form">
       <div class="field"><label for="s-rh">Remind at</label><select id="s-rh">${[...Array(24)].map((_, h) => `<option value="${h}" ${h === s.reminderHour ? 'selected' : ''}>${new Date(2000, 0, 1, h).toLocaleTimeString(undefined, { hour: 'numeric' })}</option>`).join('')}</select></div>
     </div>
     <div class="btn-row" style="margin-bottom:6px"><button class="btn secondary" data-act="ics">Add to calendar</button><button class="btn secondary" data-act="notify">Allow alerts</button></div>
     <p class="form-note" style="margin-top:6px">Calendar reminders are the reliable option: they repeat on your schedule even when Cadence is closed. Alerts only fire when you open the app on a shot day.</p>
-
+    `}
+    ${first ? '' : `
     <div class="section-label">Data</div>
     <div class="btn-row" style="margin-bottom:10px"><button class="btn plain" data-act="export">Export backup</button><button class="btn plain" data-act="import">Import file</button></div>
     <button class="btn plain" data-act="csv" style="margin-bottom:10px">Export shots & weights (CSV)</button>
@@ -636,12 +729,22 @@ function settingsSheet(first = false) {
     s.proteinG = num('s-p') ?? s.proteinG;
     s.calories = num('s-cal') ?? s.calories;
     if ($('#s-rh')) s.reminderHour = +$('#s-rh').value;
+    if ($('#s-ron')) s.remindersOn = $('#s-ron').value === '1';
+    if ($('#s-rt')) {
+      const [h0, m0] = reminderClock();
+      const shown = String(h0).padStart(2, '0') + ':' + String(m0).padStart(2, '0');
+      if ($('#s-rt').value && $('#s-rt').value !== shown) s.reminderTime = $('#s-rt').value; // only pin a time the user changed
+    }
+    let turnedOnHealth = false;
+    if ($('#s-hk')) { const on = $('#s-hk').value === '1'; turnedOnHealth = on && !s.healthSync; s.healthSync = on; }
     if (s.med === 'custom') {
       s.custom = { name: $('#c-name').value || 'Custom', F: Math.min(1, Math.max(0.01, num('c-f') || 0.8)), t12: Math.max(1, num('c-t12') || 120), tmax: Math.max(1, num('c-tmax') || 24) };
     }
     s.onboarded = true;
     save();
     if (!first) toast('Settings saved');
+    scheduleReminders();
+    if (turnedOnHealth) syncHealth(true);
   });
   const body = $('#sheet-body');
   $('#s-med').addEventListener('change', (e) => {
@@ -654,6 +757,7 @@ function settingsSheet(first = false) {
   body.addEventListener('click', (e) => {
     const a = e.target.closest('[data-act]')?.dataset.act;
     if (a === 'ics') downloadICS();
+    if (a === 'health-import') syncHealth(true);
     if (a === 'notify') askNotify();
     if (a === 'export') download(`cadence-backup-${dayKey(Date.now())}.json`, JSON.stringify(state, null, 2), 'application/json');
     if (a === 'csv') exportCSV();
@@ -674,6 +778,7 @@ function settingsSheet(first = false) {
           added++;
         }
         save(); closeSheet(); render(); toast(added ? `Added ${plural(added, 'shot')}` : 'Those shots are already logged');
+        scheduleReminders();
         return;
       }
       if (!Array.isArray(data.shots) || !Array.isArray(data.weights)) throw new Error('bad');
@@ -689,7 +794,15 @@ function medNote(k) {
 }
 
 /* ───────────── Export / reminders ───────────── */
-function download(name, text, type) {
+async function download(name, text, type) {
+  if (Files && Sharer) {
+    // WKWebView ignores <a download>; write to the cache and hand the file to the iOS share sheet.
+    try {
+      const { uri } = await Files.writeFile({ path: name, data: text, directory: 'CACHE', encoding: 'utf8' });
+      await Sharer.share({ title: name, files: [uri] });
+    } catch (e) { if (!/cancel/i.test(String(e && e.message))) toast('Couldn’t share the file'); }
+    return;
+  }
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([text], { type }));
   a.download = name; a.click();
@@ -778,10 +891,16 @@ $('#view').addEventListener('click', (e) => {
 
 let resizeT;
 addEventListener('resize', () => { clearTimeout(resizeT); resizeT = setTimeout(afterRender, 150); });
-document.addEventListener('visibilitychange', () => { if (!document.hidden) { render(); checkDue(); } });
+function onForeground() {
+  if (NATIVE) {
+    scheduleReminders();
+    if (state.settings.healthSync) syncHealth(false);
+  } else checkDue();
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { render(); onForeground(); } });
 
-if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
+if (!NATIVE && 'serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
 
 render(true);
 if (!state.settings.onboarded) settingsSheet(true);
-checkDue();
+onForeground();

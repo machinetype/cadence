@@ -1,0 +1,14 @@
+{
+  "appId": "com.machinetype.cadence",
+  "appName": "Cadence",
+  "webDir": "www",
+  "ios": {
+    "contentInset": "never",
+    "backgroundColor": "#F2F2F7"
+  },
+  "plugins": {
+    "LocalNotifications": {
+      "iconColor": "#5856D6"
+    }
+  }
+}
