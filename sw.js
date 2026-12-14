@@ -1,5 +1,5 @@
 // Offline-first app shell. Bump VERSION when shipping changed files.
-const VERSION = 'cadence-v1';
+const VERSION = 'cadence-v2';
 const SHELL = ['./', 'index.html', 'styles.css', 'app.js', 'manifest.webmanifest', 'icon.svg', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', (e) => {

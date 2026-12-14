@@ -617,7 +617,7 @@ function settingsSheet(first = false) {
     <p class="form-note" style="margin-top:6px">Calendar reminders are the reliable option: they repeat on your schedule even when Cadence is closed. Alerts only fire when you open the app on a shot day.</p>
 
     <div class="section-label">Data</div>
-    <div class="btn-row" style="margin-bottom:10px"><button class="btn plain" data-act="export">Export backup</button><button class="btn plain" data-act="import">Import backup</button></div>
+    <div class="btn-row" style="margin-bottom:10px"><button class="btn plain" data-act="export">Export backup</button><button class="btn plain" data-act="import">Import file</button></div>
     <button class="btn plain" data-act="csv" style="margin-bottom:10px">Export shots & weights (CSV)</button>
     <button class="btn danger" data-act="wipe">Erase all data</button>
     <input type="file" id="import-file" accept="application/json,.json" hidden>`}
@@ -664,6 +664,18 @@ function settingsSheet(first = false) {
   if (file) file.addEventListener('change', async () => {
     try {
       const data = JSON.parse(await file.files[0].text());
+      if (data.type === 'cadence-shots' && Array.isArray(data.shots)) {
+        // Partial file: add shots to the existing log, using current medication/dose where unspecified.
+        let added = 0;
+        for (const x of data.shots) {
+          const t = new Date(x.time).getTime(); // "YYYY-MM-DDTHH:mm" parses as local time
+          if (!t || state.shots.some((s0) => Math.abs(s0.t - t) < HOUR)) continue;
+          state.shots.push({ id: uid(), t, med: x.med || s.med, dose: x.dose ?? s.dose, site: x.site || null, pain: x.pain ?? null, notes: x.notes || '' });
+          added++;
+        }
+        save(); closeSheet(); render(); toast(added ? `Added ${plural(added, 'shot')}` : 'Those shots are already logged');
+        return;
+      }
       if (!Array.isArray(data.shots) || !Array.isArray(data.weights)) throw new Error('bad');
       state = { ...structuredClone(DEFAULTS), ...data, settings: { ...DEFAULTS.settings, ...data.settings } };
       save(); closeSheet(); render(); toast('Backup restored');
